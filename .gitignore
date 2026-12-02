@@ -1,0 +1,66 @@
+# External research repositories
+/external/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Credentials and private configuration
+.ssh/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+
+# Temporary files
+*.log
+*.tmp
+*.bak
+
+# Generated databases
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite3
+
+# Large model checkpoints
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Raw experimental data
+/results/raw/
+
+# Operating system files
+.DS_Store
+Thumbs.db
