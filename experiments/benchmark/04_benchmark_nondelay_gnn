@@ -1,0 +1,326 @@
+"""Frozen-policy action-mask ablation for deterministic JSSP."""
+import argparse
+import csv
+import hashlib
+import json
+import os
+import random
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+from statistics import median, mean
+from time import perf_counter
+
+ROOT = Path(__file__).resolve().parents[2]
+PACKAGE = ROOT / 'external/unified-graph-rl-jssp/examples/20x20_model.tar.gz'
+SIZES = ['6x6','10x10','15x15','20x20','30x20','50x50']
+HEURISTICS = ['nondelay_spt','nondelay_mwr','nondelay_fddmwr']
+
+def atomic_csv(path, rows):
+    if not rows:
+        return
+    temp = path.with_suffix('.tmp')
+    with temp.open('w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temp, path)
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, separators=(',', ':')).encode()).hexdigest()
+
+def key(r):
+    return r['size'], int(r['seed']), int(r['repeat']), r['method']
+
+def valid_row(r):
+    return str(r['valid']) == 'True' and str(r['complete']) == 'True' and r['makespan'] != ''
+
+def summarize(rows, out):
+    groups = {}
+    for r in rows:
+        groups.setdefault((r['size'], int(r['seed']), r['method']), []).append(r)
+    summary = []
+    for (size, seed, method), group in groups.items():
+        good = [r for r in group if valid_row(r)]
+        summary.append(dict(size=size, seed=seed, method=method, runs=len(group), valid_runs=len(good), median_makespan=median(float(r['makespan']) for r in good) if good else '', median_runtime_ms=median(float(r['runtime_ms']) for r in good) if good else ''))
+    atomic_csv(out/'summary.csv', summary)
+    paired=[]
+    for size,seed,method in groups:
+        if not method.startswith('gnn_') or method=='gnn_unrestricted':
+            continue
+        required=[method,'gnn_unrestricted',*HEURISTICS]
+        if not all((size,seed,m) in groups for m in required):
+            continue
+        g=[next(x for x in summary if (x['size'],x['seed'],x['method'])==(size,seed,m)) for m in required]
+        if any(x['valid_runs']!=x['runs'] or x['median_makespan']=='' for x in g):
+            continue
+        c,b=map(lambda x:float(x['median_makespan']),g[:2])
+        h=min(float(x['median_makespan']) for x in g[2:])
+        paired.append(dict(size=size,seed=seed,method=method,makespan=c,unrestricted=b,best_nd_heuristic=h,improvement_vs_unrestricted_percent=100*(1-c/b),gap_vs_best_nd_percent=100*(c/h-1),runtime_ms=g[0]['median_runtime_ms']))
+    atomic_csv(out/'paired.csv',paired)
+
+def direct_action(actor, x, edges, mask, candidate, skip):
+    ids = torch.where(mask)[0]
+    if not ids.numel():
+        raise RuntimeError('No valid actions')
+    if skip and ids.numel() == 1:
+        return ids[0], None, True
+    if not candidate:
+        logits = actor(x, edges, mask)
+        return logits.masked_fill(~mask, float('-inf')).argmax(), logits[mask], False
+    h, g, _ = actor.shared_extractor(x, edges)
+    ops = h[:mask.numel()][ids]
+    logits = actor.policy_head(concat_node_graph_features(ops, g)).squeeze(-1)
+    return ids[logits.argmax()], logits, False
+
+
+def rollout(solver, instance, mode, delta=None, check=False, reference=None):
+    env = solver._create_not_random_env(instance)
+    try:
+        solver._load_model(env)
+        policy = solver.policy_module
+        policy.eval()
+        actor = next(m for m in policy.modules() if isinstance(m, SB3LikeActorMatrix))
+        if actor.forward_type != 'operation':
+            raise RuntimeError('Operation-level policy required')
+        light = mode != 'original'
+        candidate = light
+        skip = False
+        cache_edge = mode in ('cached_edge', 'combined_cache')
+        cache_machine = mode in ('cached_machine', 'combined_cache')
+        seq, states = [], []
+        max_error, skipped = 0.0, 0
+        restricted_steps, candidate_total, original_total = 0, 0, 0
+        wait_total = 0.0
+        n = sum(map(len, instance))
+        with torch.no_grad(), set_exploration_type(ExplorationType.DETERMINISTIC):
+            td = env.reset()
+            core = env.base_env.env
+            schedule = core.schedule
+            provider = core.observation_provider
+            # Use identical initial observation, with no reset/setup in timing.
+            x, edges, mask = td['observation','node_feats'], td['observation','edge_index'], td['mask']
+            start = perf_counter()
+            # Scope caches to this newly reset instance, never to the solver.
+            # Keep original edge order, dtype and shape from upstream.
+            cache_start = perf_counter()
+            if cache_edge or cache_machine:
+                if provider.name != 'lb_bipartite_non_overlapping_gnn':
+                    raise RuntimeError('Unsupported observation provider for static caching')
+            if cache_edge:
+                # Reset has already built the exact edge tensor. Reuse it.
+                cached_edges = edges
+            if cache_machine:
+                # Build the same ordered lists as the upstream full scan.
+                mapping = [[] for _ in range(schedule.num_machines)]
+                for j, job_ops in enumerate(schedule.instance):
+                    for o, (m, _) in enumerate(job_ops):
+                        mapping[m].append((j, o))
+                if check:
+                    for m, ops in enumerate(mapping):
+                        if ops != schedule.get_operations_on_machine(m):
+                            raise RuntimeError('Machine mapping mismatch')
+
+                def cached_operations(machine_id):
+                    if not 0 <= machine_id < len(mapping):
+                        raise ValueError('Invalid machine ID')
+                    return mapping[machine_id]
+
+                # The upstream feature builder only reads these lists.
+                # Patch this local Schedule instance, not its class or source.
+                schedule.get_operations_on_machine = cached_operations
+            setup_ms = (perf_counter()-cache_start)*1000
+            while len(seq) < n:
+                if not light:
+                    if td['done'].item():
+                        raise RuntimeError('Premature termination')
+                    x, edges, mask = td['observation','node_feats'], td['observation','edge_index'], td['mask']
+                if mode == 'original':
+                    td = policy(td)
+                    action = td['action']
+                    logits = td['logits'][mask] if check else None
+                    did_skip = False
+                else:
+                    ids = torch.where(mask)[0]
+                    starts = [schedule.get_earliest_start_time(*schedule.flat_index_to_job_op(int(i))) for i in ids.tolist()]
+                    earliest = min(starts)
+                    filtered = mask.clone()
+                    if delta is not None:
+                        for i, t in zip(ids.tolist(), starts):
+                            if t > earliest + delta + 1e-9:
+                                filtered[i] = False
+                    original_total += len(starts)
+                    candidate_total += int(filtered.sum().item())
+                    restricted_steps += int(not torch.equal(filtered, mask))
+                    action, logits, did_skip = direct_action(actor, x, edges, filtered, candidate, skip)
+                    wait_total += starts[ids.tolist().index(int(action.item()))] - earliest
+                a = int(action.item())
+                if not mask[a].item():
+                    raise RuntimeError('Illegal action')
+                if check:
+                    if reference is None:
+                        states.append((x.clone(), edges.clone(), mask.clone(), logits.clone(), a))
+                    else:
+                        rx, re, rm, rl, ra = reference[len(seq)]
+                        if not (torch.equal(x, rx) and torch.equal(edges, re) and torch.equal(mask, rm)):
+                            raise RuntimeError(f'Observation mismatch at step {len(seq)+1}')
+                        if logits is not None:
+                            max_error = max(max_error, (logits-rl).abs().max().item())
+                            torch.testing.assert_close(logits, rl, atol=1e-5, rtol=1e-5)
+                        elif mask.sum().item() != 1:
+                            raise RuntimeError('Unsafe skip')
+                        if a != ra:
+                            raise RuntimeError(f'Action mismatch at step {len(seq)+1}')
+                seq.append(a)
+                skipped += int(did_skip)
+                if light:
+                    job, op = schedule.flat_index_to_job_op(a)
+                    if schedule.job_next_op[job] != op or not schedule.schedule_job(job):
+                        raise RuntimeError('Invalid schedule transition')
+                    # No reward, schedule copy, Gym step or TensorDict construction.
+                    # Keep the original observation semantics, including final state.
+                    if cache_edge:
+                        x = torch.from_numpy(provider._build_node_features(schedule))
+                        edges = cached_edges
+                    else:
+                        obs = provider.get_observation(schedule)
+                        x = torch.from_numpy(obs['node_feats'])
+                        edges = torch.from_numpy(obs['edge_index'])
+                    mask = torch.from_numpy(schedule.get_valid_operation_mask())
+                else:
+                    td['action'] = action
+                    td = env.step(td)['next']
+            elapsed = (perf_counter()-start)*1000
+            if not light and (not td['done'].item() or td['truncated'].item()):
+                raise RuntimeError('Unexpected termination status')
+            if check and reference is not None and len(reference) != len(seq):
+                raise RuntimeError('Reference length mismatch')
+        valid, violations = schedule.validate_schedule()
+        if not valid or not schedule.is_complete():
+            raise RuntimeError(f'Invalid schedule: {violations}')
+        return dict(runtime_ms=elapsed, cache_setup_ms=setup_ms, sequence=seq, schedule=dict(schedule.scheduled),
+                    makespan=schedule.get_makespan(), max_logit_error=max_error,
+                    skipped_steps=skipped, states=states, restricted_steps=restricted_steps, candidate_total=candidate_total, original_total=original_total, wait_total=wait_total)
+    finally:
+        env.close()
+
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--sizes',nargs='+',choices=SIZES,default=['20x20'])
+    p.add_argument('--seeds',nargs='+',type=int,default=[42,43,44,45,46])
+    p.add_argument('--repeats',type=int,default=3)
+    p.add_argument('--threads',type=int,default=1)
+    p.add_argument('--deltas',nargs='+',type=int,default=[0,5,10,20,50])
+    p.add_argument('--output-dir',type=Path)
+    p.add_argument('--reference-csv',type=Path,default=ROOT/'results/benchmark/scalability/20261206_123212_417153/benchmark.csv')
+    p.add_argument('--resume',action='store_true')
+    p.add_argument('--status',action='store_true')
+    a=p.parse_args()
+    if min(a.repeats,a.threads)<1 or min(a.deltas)<0 or any(len(set(v))!=len(v) for v in (a.sizes,a.seeds,a.deltas)):
+        p.error('Invalid or duplicate settings')
+    if (a.resume or a.status) and not a.output_dir:
+        p.error('--output-dir required')
+    out=(a.output_dir or ROOT/'results/benchmark/nondelay_gnn'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')).resolve()
+    settings=dict(sizes=a.sizes,seeds=a.seeds,repeats=a.repeats,threads=a.threads,deltas=a.deltas)
+    methods=HEURISTICS+['gnn_unrestricted']+[f'gnn_delta_{d}' for d in a.deltas]
+    expected=[]
+    for size in a.sizes:
+        for seed in a.seeds:
+            for r in range(1,a.repeats+1):
+                shift=(r-1)%len(methods)
+                expected.extend((size,seed,r,m) for m in methods[shift:]+methods[:shift])
+    path=out/'benchmark.csv'
+    rows=[]
+    if a.resume or a.status:
+        old=json.loads((out/'config.json').read_text())
+        if old['settings']!=settings:
+            p.error('Resume settings must match saved settings')
+        if path.exists():
+            with path.open(newline='') as f: rows=list(csv.DictReader(f))
+    done={key(r):r for r in rows}
+    if len(done)!=len(rows) or not set(done).issubset(expected):
+        raise RuntimeError('Invalid checkpoint keys')
+    print(f'Results: {out}\nSaved: {len(done)}/{len(expected)}',flush=True)
+    if a.status:
+        print('Next:',next((k for k in expected if k not in done),'COMPLETE'))
+        return
+    global torch, SB3LikeActorMatrix, concat_node_graph_features, ExplorationType, set_exploration_type
+    import torch
+    from jssp_gnn.modules.graph_matrix import SB3LikeActorMatrix
+    from jssp_gnn.utils.tensor_ops import concat_node_graph_features
+    from torchrl.envs.utils import ExplorationType, set_exploration_type
+    from jssp_gnn.solver import GnnMatrixSolver
+    from jssp_core.instances.jssp import generate_random_jssp_instance, validate_instance, get_ft06_instance
+    from jssp_core.solver.heuristics import job_heuristic_factory, heuristic_rng
+    fingerprints={str(x):hashlib.sha256(x.read_bytes()).hexdigest() for x in (Path(__file__).resolve(),PACKAGE)}
+    reference={}
+    if a.reference_csv.is_file():
+        fingerprints['reference_csv']=hashlib.sha256(a.reference_csv.read_bytes()).hexdigest()
+        with a.reference_csv.open(newline='') as f:
+            for r in csv.DictReader(f):
+                k=(r['size'],int(r['seed']))
+                v=reference.setdefault(k,{'hash':r['instance_hash'],'gnn':set(),'sequence':set(),'schedule':set()})
+                if v['hash']!=r['instance_hash']: raise RuntimeError('Inconsistent reference hash')
+                if r['method']=='gnn_optimized' and valid_row(r):
+                    v['gnn'].add(float(r['makespan'])); v['sequence'].add(r['sequence_hash']); v['schedule'].add(r['schedule_hash'])
+    else:
+        print('Reference CSV missing; prior benchmark equivalence cannot be checked.',flush=True)
+    if a.resume:
+        if old['hashes']!=fingerprints: raise RuntimeError('Code, model or reference changed')
+    else:
+        out.mkdir(parents=True,exist_ok=False)
+        (out/'config.json').write_text(json.dumps(dict(settings=settings,hashes=fingerprints),indent=2))
+    torch.set_num_threads(a.threads)
+    torch.set_num_interop_threads(1)
+    torch.manual_seed(42)
+    solver=GnnMatrixSolver.from_package(str(PACKAGE),device='cpu')
+    rollout(solver,get_ft06_instance(),'combined_cache')
+    for size in a.sizes:
+        jobs,machines=map(int,size.split('x'))
+        for seed in a.seeds:
+            pending=[k for k in expected if k[:2]==(size,seed) and k not in done]
+            if not pending: continue
+            random.seed(seed)
+            instance=generate_random_jssp_instance(jobs,machines,1,99)
+            ok,issues=validate_instance(instance)
+            if not ok: raise RuntimeError(issues)
+            ih=instance.get_hash(); lb=instance.get_lower_bound()
+            ref=reference.get((size,seed))
+            if ref and ref['hash']!=ih: raise RuntimeError('Reference instance mismatch')
+            if any(r['instance_hash']!=ih for r in rows if key(r)[:2]==(size,seed)): raise RuntimeError('Checkpoint instance mismatch')
+            for k in pending:
+                _,_,rep,method=k
+                data=deepcopy(instance)
+                print(f'Running {size} seed={seed} r={rep}/{a.repeats} {method}',flush=True)
+                start=perf_counter(); c=loop=''; seq=plan=''; restricted=before=after=wait=''; match=''
+                if method.startswith('gnn_'):
+                    delta=None if method=='gnn_unrestricted' else int(method.split('_')[-1])
+                    result=rollout(solver,data,'combined_cache',delta=delta)
+                    runtime=(perf_counter()-start)*1000
+                    c=result['makespan']; loop=result['runtime_ms']
+                    seq=digest(result['sequence']); plan=digest(sorted((j,o,t) for (j,o),t in result['schedule'].items()))
+                    restricted=result['restricted_steps']; before=result['original_total']; after=result['candidate_total']; wait=result['wait_total']
+                    if method=='gnn_unrestricted' and ref and ref['gnn']:
+                        match=c in ref['gnn'] and seq in ref['sequence'] and plan in ref['schedule']
+                        if not match: raise RuntimeError('Unrestricted baseline differs from Module 06.2')
+                else:
+                    heuristic_rng.seed(seed)
+                    schedule=job_heuristic_factory(method).solve(data)
+                    runtime=(perf_counter()-start)*1000
+                    valid,violations=schedule.validate_schedule()
+                    if not valid or not schedule.is_complete(): raise RuntimeError(str(violations))
+                    c=schedule.get_makespan()
+                if c<lb: raise RuntimeError('Makespan below lower bound')
+                row=dict(size=size,seed=seed,repeat=rep,method=method,instance_hash=ih,reference_hash_match=(ref['hash']==ih if ref else ''),baseline_match=match,makespan=c,lower_bound=lb,lower_bound_gap_percent=100*(c/lb-1),runtime_ms=runtime,gnn_loop_ms=loop,restricted_steps=restricted,original_candidate_total=before,filtered_candidate_total=after,selected_est_slack_sum=wait,status='FEASIBLE',valid=True,complete=True,sequence_hash=seq,schedule_hash=plan)
+                rows.append(row); done[k]=row
+                atomic_csv(path,rows); summarize(rows,out)
+                print(f'SAVED {len(done)}/{len(expected)} Cmax={c} ms={runtime:.3f}',flush=True)
+    summarize(rows,out)
+    print(f'Finished: {out}',flush=True)
+
+if __name__=='__main__':
+    main()
